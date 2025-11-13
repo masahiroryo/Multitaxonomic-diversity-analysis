@@ -1,0 +1,301 @@
+---
+title: "Appendix: Buchholz et al. 202X A multi-taxon approach reveals multi-directional urbanisation effects in a metropolitan region"
+author: "Masahiro Ryo"
+date: "Last update: 11 Nov 2025"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+<br/>
+
+## 1. Introduction
+The author of this document and R script is **Masahiro Ryo**.  
+The data and R script are available [here]()
+<br/>
+**In Section 2**, we read the R packages and dataset.  
+**In Section 3**, we build conditional random forest regression models for each measure of ecological diversity (species richness, abundance, and redlist species richness). Model performance is assessed by R²; feature importance is estimated based on permutation-derived performance drops. Accumulated Local Effects (ALE) plots are used to visualize the marginal influence of individual predictors.
+
+## 2. R packages and dataset
+### 2.1. Reading R packages
+We use the following R packages. If you have not installed any of them, please do so before the next step.
+```{r libraries, message=F, warning=F}
+library(knitr)     # for R Markdown
+library(tidyverse) # for data processing & visualization
+library(mlr)       # for machine learning analysis
+library(iml)       # for machine learning analysis
+
+```
+<br/>
+
+### 2.2. Reading the dataset & standardization
+We use the following dataset. The dataset is available at the same repository. The dataset's format is xlsx.  
+We read the dataset and then standardize the observed values. Standardization is conducted for each unique set of Entity_type (Richness/Abundance/Redlist) and Taxonomic_group (Plant/Moss/etc.). For abundance data, we apply log10(Y+1) transformation before standardization.
+
+```{r data_read_standardization}
+# original dataset reading
+df.org <- 
+  readxl::read_excel("../data/B10_Dataset_20210302.xlsx", na="") %>% 
+  mutate(Patch_size = log10(Patch_size))
+# data restructuring & standardization
+df.long <- 
+  df.org %>% 
+  pivot_longer(., cols = c(12:41),
+               names_to = c("Taxonomic_group", "Ecological_entity"),
+               names_sep = "_",
+               values_to = "Y"
+    )%>% 
+  mutate(Ecological_entity = as.factor(Ecological_entity),
+         Taxonomic_group = as.factor(Taxonomic_group)) %>% 
+  drop_na() %>% 
+  group_by(Ecological_entity, Taxonomic_group) %>% 
+  mutate(Y = ifelse(Ecological_entity=="Abundance",scale(log10(Y+1)),scale(Y))) # mean=0, sigma=1
+```
+
+
+### 2.3. Multidiversity score calculation
+Multidiversity measure is an averaged score of standardized ecological entity across taxonomic groups. It assumes that all taxonomic groups are equally important, given the equal weighting. A multidiversity score is calculated at each site for each Entity_type (Richness/Abundance/Redlist). 
+
+```{r data_score_calculation}
+# taking the mean of standardized scores across taxonomic groups 
+# for each ecological entity at each site 
+df_multidiversity <-
+  df.long %>% 
+  drop_na() %>% 
+  group_by(Site_ID, Ecological_entity) %>% 
+  mutate(Multidiversity = mean(Y)) %>% 
+  ungroup(Ecological_entity) %>% 
+  pivot_wider(., id_cols = c(1:11),   # restructuring the data into wide format
+              names_from = c(Ecological_entity),
+              values_from = Multidiversity,
+              values_fn = mean) %>% 
+  as.data.frame()
+
+# Summary stats
+df_multidiversity$Redlist |> sd()
+
+# Show how the data looks like
+kable(df_multidiversity[c(1:5),], caption="Dataset")
+```
+<br/>
+
+## 3. Statistical modeling
+For each ecological entity we build a regression model.  
+We use conditional random forests algorithm for modeling. For model assessment, we evaluate the R-squared value of the fitted model, estimate the relative variable importance of predictors, and estimate the variable association curves.
+
+### 3.1. For species richness (species number)
+Model fit and performance assessment
+```{r model_species_richness}
+# mlr package for model fitting
+task.sp    <- makeRegrTask(data = df_multidiversity[,c(-1,-13,-14)], target = "Species.number")
+learner.sp <- makeLearner(cl="regr.cforest", predict.type = "response")
+set.seed(1)
+model.cforest.sp <- mlr::train(learner.sp, task.sp)
+
+# model performance
+set.seed(1)
+model.cforest.sp %>% predict(., task.sp) %>% performance(., measures=rsq)
+```
+
+```{r plot}
+ggplot(data = df_multidiversity, aes(x=Impervious_area, y=Species.number))+
+  geom_point() +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"))  + 
+  xlab("Land use intensity: Impervious area (%)") +
+  ylab("Multitrophic biodiversity") +
+  theme_bw()
+```
+
+Fitted model interpretation with permutation variable importance measure.
+```{r model_species_richness_varimp}
+  # for iml package
+predictor.sp <-   Predictor$new(model.cforest.sp, 
+                  data = df_multidiversity[,c(-1,-13,-14)], 
+                  y = "Species.number")
+
+# variable importance
+# Compute feature importances as the performance drop in root mean squared error
+set.seed(1)
+imp.sp <- FeatureImp$new(predictor.sp, loss = "rmse", 
+                         compare = "ratio", n.repetitions = 400) %>% # n.repetitions = 400 in real run
+          plot() + theme_bw()
+
+imp.sp
+```
+
+Calculate p-value for each feature by permutation (400 times)
+```{r perm_species_richness}
+
+# Compute observed R² on training data
+pred_obs <- predict(model.cforest.sp, task.sp)
+r2_obs   <- performance(pred_obs, measures = rsq)
+
+# Define permutation test function for one feature
+perm_test_feature <- function(feature, n_perm = 400, model = model, task = task) { # n_perm = 400 in real run
+  data_perm <- getTaskData(task)
+  r2_perm <- numeric(n_perm)
+  
+  for (b in seq_len(n_perm)) {
+    data_perm[[feature]] <- sample(data_perm[[feature]])  # permute feature
+    pred_b <- predict(model, newdata = data_perm)
+    r2_perm[b] <- performance(pred_b, measures = rsq)
+  }
+  
+  # observed importance (drop in R²)
+  delta_obs <- r2_obs - mean(r2_perm)
+  
+  # p-value = probability permuted R² ≥ observed R²
+  p_value <- (1 + sum(r2_perm >= r2_obs)) / (n_perm + 1)
+  
+  data.frame(feature, r2_obs, mean_r2_perm = mean(r2_perm),
+             delta_r2 = delta_obs, p_value)
+}
+
+# Apply to all predictors
+features <- colnames(df_multidiversity[, c(-1,-12,-13,-14)])
+
+results.sp <- data.frame()
+set.seed(2)
+for (feature in features) {
+  results <- perm_test_feature(feature = feature, model = model.cforest.sp, task = task.sp)
+  results.sp <- rbind(results.sp,results)
+}
+
+results.sp
+```
+
+Fitted model interpretation with ALE plot.
+
+```{r model_species_richness_ALEplot}
+# ALE plot for all predictor variables
+set.seed(1)
+ALEplots.sp <-  FeatureEffects$new(predictor.sp, method = "ale") %>% plot() 
+ALEplots.sp
+```
+<br/>
+<br/>
+
+### 3.2. For redlist species richness (species number)
+Model fit and performance assessment
+```{r model_species_richness_redlist}
+# mlr package for model fitting
+task.rd    <- makeRegrTask(data = df_multidiversity[,c(-1,-12,-13)], target = "Redlist")
+learner.rd <- makeLearner(cl="regr.cforest", predict.type = "response")
+set.seed(1)
+model.cforest.rd <- mlr::train(learner.rd, task.rd)
+
+# model performance
+set.seed(1)
+model.cforest.rd %>% predict(., task.rd) %>% performance(., measures=rsq)
+```
+
+Fitted model interpretation with permutation variable importance measure.
+```{r model_species_richness_varimp_redlist}
+  # for iml package
+predictor.rd <-   Predictor$new(model.cforest.rd, 
+                  data = df_multidiversity[,c(-1,-12,-13)], 
+                  y = "Redlist")
+
+# variable importance
+# Compute feature importances as the performance drop in root mean squared error
+set.seed(1)
+imp.rd <- FeatureImp$new(predictor.rd, loss = "rmse", 
+                         compare = "ratio", n.repetitions = 400) %>% 
+          plot() + theme_bw()
+
+imp.rd
+```
+
+Calculate p-value for each feature by permutation (400 times)
+```{r perm_species_richness_redlist}
+
+# Compute observed R² on training data
+pred_obs <- predict(model.cforest.rd, task.rd)
+r2_obs   <- performance(pred_obs, measures = rsq)
+
+# Apply to all predictors
+results.rd <- data.frame()
+set.seed(2)
+for (feature in features) {
+  results <- perm_test_feature(feature = feature, model = model.cforest.rd, task = task.rd)
+  results.rd <- rbind(results.rd,results)
+}
+
+results.rd
+```
+
+Fitted model interpretation with ALE plot.
+
+```{r model_species_richness_ALEplot_redlist}
+# ALE plot for all predictor variables
+set.seed(1)
+ALEplots.rd <-  FeatureEffects$new(predictor.rd, method = "ale") %>% plot()
+ALEplots.rd
+```
+<br/>
+<br/>
+
+
+<br/>
+<br/>
+
+### 3.3. For abundance
+Model fit and performance assessment
+```{r model_abundance}
+# mlr package for model fitting
+task.ab    <- makeRegrTask(data = df_multidiversity[,c(-1,-12,-14)], target = "Abundance")
+learner.ab <- makeLearner(cl="regr.cforest", predict.type = "response")
+set.seed(1)
+model.cforest.ab <- mlr::train(learner.ab, task.ab)
+
+# model performance
+set.seed(1)
+model.cforest.ab %>% predict(., task.ab) %>% performance(., measures=rsq)
+```
+
+Fitted model interpretation with permutation variable importance measure.
+```{r model_variable_importance_abundance}
+# for iml package
+predictor.ab <-   Predictor$new(model.cforest.ab, 
+                  data = df_multidiversity[,c(-1,-12,-14)], 
+                  y = "Abundance")
+
+# variable importance
+# Compute feature importances as the performance drop in root mean squared error
+set.seed(1)
+imp.ab <- FeatureImp$new(predictor.ab, loss = "rmse", 
+                         compare = "ratio", n.repetitions = 400) %>% 
+          plot() + theme_bw()
+
+imp.ab
+```
+
+
+Calculate p-value for each feature by permutation (400 times)
+```{r perm_abundance}
+
+# Compute observed R² on training data
+pred_obs <- predict(model.cforest.ab, task.ab)
+r2_obs   <- performance(pred_obs, measures = rsq)
+
+# Apply to all predictors
+results.ab <- data.frame()
+set.seed(2)
+for (feature in features) {
+  results <- perm_test_feature(feature = feature, model = model.cforest.ab, task = task.ab)
+  results.ab <- rbind(results.ab,results)
+}
+
+results.ab
+```
+
+Fitted model interpretation with ALE plot.
+
+```{r model_species_richness_ALEplot_abundance}
+# ALE plot for all predictor variables
+set.seed(1)
+ALEplots.ab <-  FeatureEffects$new(predictor.ab, method = "ale") %>% plot() 
+ALEplots.ab
+```
